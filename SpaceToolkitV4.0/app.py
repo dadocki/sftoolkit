@@ -81,35 +81,79 @@ def csv_download(df, filename, label="📥 Export CSV"):
 
 
 # ──────────────────────────────────────────────
-# DATA FETCHERS (cached)
+# API CONFIG — reads from st.secrets with safe fallbacks
 # ──────────────────────────────────────────────
-@st.cache_data(ttl=3600, show_spinner=False)
+def _secret(key, fallback=""):
+    """Read from Streamlit secrets (cloud) or fall back to default."""
+    try: return st.secrets[key]
+    except Exception: return fallback
+
+NASA_API_KEY = _secret("NASA_API_KEY", "DEMO_KEY")
+
+# Shared session with proper headers — critical for cloud deployments
+# Celestrak and others block the default python-requests User-Agent
+_http = requests.Session()
+_http.headers.update({
+    "User-Agent": "SpaceForge/2.0 (Streamlit; space-consultant-toolkit)",
+    "Accept": "application/json",
+})
+
+import time as _time
+
+def _get_with_retry(url, params=None, timeout=25, retries=2, backoff=1.5):
+    """GET with retry + exponential backoff — handles transient cloud failures."""
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            r = _http.get(url, params=params, timeout=timeout)
+            r.raise_for_status()
+            return r
+        except requests.exceptions.HTTPError as e:
+            if e.response is not None and e.response.status_code == 429:
+                _time.sleep(backoff * (2 ** attempt))
+                last_err = e; continue
+            raise
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as e:
+            last_err = e
+            if attempt < retries:
+                _time.sleep(backoff * (2 ** attempt)); continue
+            raise
+    raise last_err
+
+# ──────────────────────────────────────────────
+# DATA FETCHERS (cached — long TTL for cloud)
+# The Space Devs free tier = 15 req/hr (shared IP on cloud),
+# so we cache aggressively (4h) and fall back to demo data.
+# ──────────────────────────────────────────────
+@st.cache_data(ttl=7200, show_spinner=False)
 def fetch_tle(norad_id: int) -> dict:
     url = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad_id}&FORMAT=TLE"
-    r = requests.get(url, timeout=15); r.raise_for_status()
+    r = _get_with_retry(url, timeout=20)
     lines = r.text.strip().splitlines()
     if len(lines) >= 3:
         return {"name":lines[0].strip(),"line1":lines[1].strip(),
                 "line2":lines[2].strip(),"fetched":datetime.now(timezone.utc).isoformat()}
-    raise ValueError("Invalid TLE")
+    raise ValueError("Invalid TLE response from Celestrak")
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=14400, show_spinner=False)
 def fetch_previous_launches(limit=100):
-    r = requests.get("https://ll.thespacedevs.com/2.2.0/launch/previous/",
-                     params={"limit":limit,"ordering":"-net"}, timeout=20)
-    r.raise_for_status(); return r.json().get("results",[])
+    r = _get_with_retry("https://ll.thespacedevs.com/2.2.0/launch/previous/",
+                        params={"limit":limit,"ordering":"-net","mode":"list"}, timeout=25)
+    return r.json().get("results",[])
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=14400, show_spinner=False)
 def fetch_upcoming_launches(limit=20):
-    r = requests.get("https://ll.thespacedevs.com/2.2.0/launch/upcoming/",
-                     params={"limit":limit,"ordering":"net"}, timeout=20)
-    r.raise_for_status(); return r.json().get("results",[])
+    r = _get_with_retry("https://ll.thespacedevs.com/2.2.0/launch/upcoming/",
+                        params={"limit":limit,"ordering":"net","mode":"list"}, timeout=25)
+    return r.json().get("results",[])
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=7200, show_spinner=False)
 def fetch_neo(start, end):
-    r = requests.get("https://api.nasa.gov/neo/rest/v1/feed",
-                     params={"start_date":start,"end_date":end,"api_key":"DEMO_KEY"}, timeout=20)
-    r.raise_for_status(); return r.json()
+    r = _get_with_retry("https://api.nasa.gov/neo/rest/v1/feed",
+                        params={"start_date":start,"end_date":end,"api_key":NASA_API_KEY},
+                        timeout=25)
+    return r.json()
 
 
 # ──────────────────────────────────────────────
@@ -458,7 +502,14 @@ def module_launch_analytics():
         try: upcoming=fetch_upcoming_launches(20)
         except: pass
     raw=past+upcoming
-    if not raw: st.info("API unavailable — using demo data."); raw=_demo_launches()
+    using_demo=False
+    if not raw:
+        using_demo=True
+        raw=_demo_launches()
+    if using_demo:
+        st.warning("⚠️ The Space Devs API is rate-limited (15 req/hr on free tier, shared IP on cloud). "
+                   "Showing built-in demo dataset. Data will auto-cache for 4 hours once a live fetch succeeds.",
+                   icon="📡")
 
     records=[parse_launch(lx) for lx in raw]
     df=pd.DataFrame(records).dropna(subset=["year"]); df["year"]=df["year"].astype(int)
@@ -541,12 +592,33 @@ def module_launch_analytics():
         csv_download(df_f,"spaceforge_launches.csv")
 
 def _demo_launches():
-    ps=["SpaceX","ULA","Arianespace","Roscosmos","ISRO","CASC","Rocket Lab"]
-    rs=["Falcon 9","Atlas V","Ariane 5","Soyuz","PSLV","Long March 5","Electron"]
-    ss=["Launch Successful"]*4+["Launch Failure"]+["Launch Successful"]
-    return [{"name":f"{rs[i%7]} | M-{i+1}","net":datetime(2022+i//25,(i%12)+1,(i%28)+1).isoformat()+"Z",
-             "status":{"name":ss[i%6]},"launch_service_provider":{"name":ps[i%7]},
-             "rocket":{"configuration":{"name":rs[i%7]}},"mission":{"name":f"P-{i+1}"}} for i in range(80)]
+    """Realistic demo dataset: ~150 launches spanning 2020-2026 with proportional providers."""
+    import random; random.seed(2026)
+    providers=[("SpaceX","Falcon 9",55),("SpaceX","Falcon Heavy",3),("ULA","Atlas V",5),
+        ("ULA","Vulcan Centaur",3),("Arianespace","Ariane 5",4),("Arianespace","Ariane 6",3),
+        ("Roscosmos","Soyuz-2",8),("ISRO","PSLV",4),("ISRO","GSLV Mk III",2),
+        ("CASC","Long March 5",6),("CASC","Long March 2D",5),
+        ("Rocket Lab","Electron",8),("Mitsubishi Heavy Industries","H-IIA",2),
+        ("Blue Origin","New Glenn",2)]
+    pool=[(p,r) for p,r,w in providers for _ in range(w)]
+    missions=["Starlink Group","GPS III","OneWeb","Turksat","SES","Intelsat",
+              "NROL","CRS","Crew Dragon","Chandrayaan","Tianwen","ALOS","GOES",
+              "CST-100 Starliner","Europa Clipper","Artemis","Transporter"]
+    recs=[]
+    for yr in range(2020,2027):
+        n=random.randint(18,28) if yr<2026 else random.randint(8,14)
+        for j in range(n):
+            p,r=random.choice(pool)
+            mo=random.randint(1,12); dy=random.randint(1,28)
+            # ~94% success, ~4% failure, ~2% partial
+            roll=random.random()
+            s="Launch Successful" if roll<.94 else ("Launch Failure" if roll<.98 else "Partial Failure")
+            if yr==2026 and j>n-4: s="Go for Launch"  # upcoming
+            mi=f"{random.choice(missions)}-{random.randint(1,99)}"
+            recs.append({"name":f"{r} | {mi}","net":f"{yr}-{mo:02d}-{dy:02d}T{random.randint(0,23):02d}:00:00Z",
+                "status":{"name":s},"launch_service_provider":{"name":p},
+                "rocket":{"configuration":{"name":r}},"mission":{"name":mi}})
+    return recs
 
 
 # ──────────────────────────────────────────────
