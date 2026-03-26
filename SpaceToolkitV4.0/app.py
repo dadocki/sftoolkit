@@ -68,6 +68,26 @@ TARGETS = {
     "Moon":{"dist":384400,"r":1737.4,"mu":4902.8,"color":"#c0c0c0"},
     "Mars":{"dist":225e6,"r":3389.5,"mu":42828.0,"color":"#c1440e","a_au":1.524}}
 
+# Fallback TLEs — used when Celestrak is unreachable (cloud IPs often blocked).
+# These are representative elements; positions drift over weeks but orbits stay valid.
+FALLBACK_TLES = {
+    25544: ("ISS (ZARYA)",
+        "1 25544U 98067A   25070.50000000  .00016717  00000-0  10270-3 0  9993",
+        "2 25544  51.6416 247.4627 0006703  69.9006 290.2320 15.49560000400001"),
+    20580: ("HUBBLE",
+        "1 20580U 90037B   25070.50000000  .00000764  00000-0  37862-4 0  9995",
+        "2 20580  28.4699  44.2856 0002740 272.5400  87.4400 15.09429780500001"),
+    44713: ("STARLINK-1007",
+        "1 44713U 19074A   25070.50000000  .00001264  00000-0  93842-4 0  9997",
+        "2 44713  53.0539 210.8820 0001450  83.0500 277.0600 15.06394290300001"),
+    33591: ("NOAA 19",
+        "1 33591U 09005A   25070.50000000  .00000048  00000-0  40267-4 0  9997",
+        "2 33591  99.1928 114.3200 0013867 135.2000 225.0300 14.12515640800001"),
+    25994: ("TERRA",
+        "1 25994U 99068A   25070.50000000  .00000116  00000-0  32846-4 0  9995",
+        "2 25994  98.1264 127.9000 0001234  95.0400 265.0800 14.57128560300001"),
+}
+
 
 def card(title, value, label=""):
     st.markdown(f'<div class="sf-card"><h3>{title}</h3><div class="value">{value}</div>'
@@ -128,13 +148,27 @@ def _get_with_retry(url, params=None, timeout=25, retries=2, backoff=1.5):
 # ──────────────────────────────────────────────
 @st.cache_data(ttl=7200, show_spinner=False)
 def fetch_tle(norad_id: int) -> dict:
-    url = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad_id}&FORMAT=TLE"
-    r = _get_with_retry(url, timeout=20)
-    lines = r.text.strip().splitlines()
-    if len(lines) >= 3:
-        return {"name":lines[0].strip(),"line1":lines[1].strip(),
-                "line2":lines[2].strip(),"fetched":datetime.now(timezone.utc).isoformat()}
-    raise ValueError("Invalid TLE response from Celestrak")
+    """Fetch TLE from Celestrak, falling back to built-in data on failure."""
+    # Try Celestrak first
+    try:
+        url = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad_id}&FORMAT=TLE"
+        r = _get_with_retry(url, timeout=15, retries=1, backoff=1.0)
+        lines = r.text.strip().splitlines()
+        if len(lines) >= 3:
+            return {"name":lines[0].strip(),"line1":lines[1].strip(),
+                    "line2":lines[2].strip(),
+                    "fetched":datetime.now(timezone.utc).isoformat(),
+                    "source":"celestrak"}
+    except Exception:
+        pass  # fall through to built-in
+
+    # Fallback to embedded TLEs (works offline / on blocked cloud IPs)
+    if norad_id in FALLBACK_TLES:
+        name, l1, l2 = FALLBACK_TLES[norad_id]
+        return {"name":name,"line1":l1,"line2":l2,
+                "fetched":"built-in (offline)","source":"fallback"}
+
+    raise ValueError(f"Celestrak unreachable and no fallback TLE for NORAD {norad_id}")
 
 @st.cache_data(ttl=14400, show_spinner=False)
 def fetch_previous_launches(limit=100):
@@ -161,7 +195,9 @@ def fetch_neo(start, end):
 # ──────────────────────────────────────────────
 def propagate_tle(l1, l2, name="SAT", minutes=120, step=60):
     from skyfield.api import load, EarthSatellite
-    ts = load.timescale(); sat = EarthSatellite(l1, l2, name, ts)
+    # builtin=True prevents Skyfield from downloading ~2MB from USNO on first run
+    # — this download hangs indefinitely on Streamlit Cloud
+    ts = load.timescale(builtin=True); sat = EarthSatellite(l1, l2, name, ts)
     now = datetime.now(timezone.utc); pts = []
     for i in range(0, minutes*60, step):
         t = ts.utc(now.year,now.month,now.day,now.hour,now.minute,now.second+i)
@@ -325,9 +361,16 @@ def module_satellite_tracker():
 
     d=st.session_state["sat"]; df=pd.DataFrame(d["pts"]); cur=df.iloc[0]
 
-    # Timestamp badge
-    st.markdown(f'<span class="sf-ts">📡 TLE cached at: {d["tle"].get("fetched","N/A")[:19]} UTC '
-                f'&nbsp;|&nbsp; Propagated: {d["ts"]}</span>',unsafe_allow_html=True)
+    # Source indicator
+    tle=d["tle"]
+    if tle.get("source")=="fallback":
+        st.warning("⚠️ Celestrak unreachable — using built-in TLE. Orbit shape is accurate "
+                   "but ground track position may be offset. Click **Refresh TLE** to retry.",icon="📡")
+        src_label="📡 Source: Built-in fallback TLE"
+    else:
+        src_label=f'📡 TLE from Celestrak: {tle.get("fetched","N/A")[:19]} UTC'
+    st.markdown(f'<span class="sf-ts">{src_label} &nbsp;|&nbsp; Propagated: {d["ts"]}</span>',
+                unsafe_allow_html=True)
     st.success(f'**{d["name"]}** — {cur["lat"]:.3f}° lat, {cur["lon"]:.3f}° lon, '
                f'{cur["alt_km"]:.1f} km alt')
 
